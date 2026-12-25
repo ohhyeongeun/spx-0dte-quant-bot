@@ -53,15 +53,34 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 $env:PYTHONPATH="src"; python -m unittest discover -s tests -v
 ```
 
-### 3. CLI 실행 (Table 2 확인 및 합성 데이터 데모 백테스트)
+### 3. CLI 실행 (Table 2, 자산 프리셋 데모, Calmar/Sharpe 파라미터 튜닝)
 
 ```bash
-# Table 2: 스프레드 폭별 1계약 최대 위험 및 최소 운용 자본 출력
-PYTHONPATH=src python -m spx_0dte_bot.cli table2
+# Table 2: SPX / XSP 스프레드 폭별 1계약 최대 위험 및 최소 운용 자본 출력
+PYTHONPATH=src python -m spx_0dte_bot.cli table2 --preset spx
+PYTHONPATH=src python -m spx_0dte_bot.cli table2 --preset xsp
 
-# 60거래일 합성 SPX 0DTE 데모 백테스트 실행 (슬리피지 35% 양보 반영)
-PYTHONPATH=src python -m spx_0dte_bot.cli demo --days 60 --equity 15000 --seed 42
+# 60거래일 합성 0DTE 데모 백테스트 실행 (슬리피지 35% 양보 반영)
+PYTHONPATH=src python -m spx_0dte_bot.cli demo --preset spx --days 60 --equity 15000 --seed 42
+
+# Table 1 별표(*) 파라미터 그리드 서치 (Calmar 또는 Sharpe 목적함수)
+PYTHONPATH=src python -m spx_0dte_bot.cli tune --preset spx --objective calmar --days 30 --top 5
 ```
+
+---
+
+## 원작자 Q&A 반영 실전 운용 노트 (Author Q&A Notes)
+
+원글 댓글 Q&A에서 원작자(최하영)님이 추가로 밝힌 실전 운용 핵심 사항을 코드 프리셋(`StrategyConfig.for_preset(...)`) 및 튜너(`tuner.py`)에 반영했습니다:
+
+- **자산별 권장 초기 자본 & 스프레드 폭**
+  - **SPX** (`--preset spx`): 초기 자본 `$15,000+`, 스프레드 폭 `10~15pt`, 현금 정산(만기 보유 가능)
+  - **XSP** (`--preset xsp`): 초기 자본 `$5,000+`, 스프레드 폭 `3~4pt`, 현금 정산
+  - **개별 주식 / ETF** (`--preset equity`, 예: SPYM): 당일 만기 옵션이 있는 날만 거래, **장 마감 전 무조건 강제 청산(`MANDATORY_PRE_CLOSE`)**, **배당락일(`EX_DIVIDEND`) 거래 차단**
+  - **코인 옵션** (`--preset btc`, 예: BTC): 현금 정산 구조, 원글 수익률 그래프는 BTC 실거래 기준
+- **파라미터 튜닝**: 사양에 적힌 기본값은 개별 주식·코인 실거래 기준이므로, SPX/XSP 적용 시 **Calmar (`CAGR / MDD`)** 또는 **Sharpe (`CAGR / Vol`)** 목적함수로 최소 15분봉/1분봉 데이터에서 워크포워드 재보정이 필요합니다.
+- **실전 체결 및 데이터**: 실제 SPX 콤보 주문은 유동성 급변 구간을 제외하면 미드 가격 기준 넓어도 5틱 이내에서 체결되는 편이며, 고빈도 백테스트 데이터는 증권사 API로 1분 단위 실시간 수집을 권장합니다.
+- **켈리 사이징 원칙**: 켈리 계산 계약 수 `N = 0`이면 절대 1계약으로 올림하지 않고 당일 진입을 건너뜁니다.
 
 ---
 
@@ -83,9 +102,10 @@ spx-0dte-quant-bot/
 │       ├── sizing.py        # 식 (14)-(15), Table 2 보수적 이산 켈리
 │       ├── execution.py     # 5.2 Cboe COB 상태 머신, 5.3 TP/Breach SL/EOD, IBKR 스켈레톤
 │       ├── backtest.py      # 6절 워크포워드 지표 (Brier, Calibration, VIX 레짐) & 데모 엔진
-│       └── cli.py           # CLI 엔트리포인트 (demo, table2)
+│       ├── tuner.py         # Calmar(CAGR/MDD) & Sharpe(CAGR/Vol) Table 1 파라미터 튜너
+│       └── cli.py           # CLI 엔트리포인트 (demo, table2, tune)
 └── tests/
-    └── test_bot.py          # 전 수식 및 규칙 검증 단위 테스트 (16개)
+    └── test_bot.py          # 전 수식, 프리셋, 튜너 검증 단위 테스트 (18개)
 ```
 
 ---

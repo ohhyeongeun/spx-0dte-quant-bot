@@ -269,10 +269,12 @@ def is_macro_blocked(
     todays_events: Iterable[MacroEventType],
     macro_cfg: MacroCalendarConfig,
     stage: Optional[SignalStage] = None,
+    block_ex_dividend: bool = False,
 ) -> bool:
-    """Section 2 & Table 1: Macro calendar blackout rules (ET).
+    """Section 2 & Table 1: Macro & corporate calendar blackout rules (ET).
 
     - EARLY_CLOSE: block all entries for the day.
+    - EX_DIVIDEND: block all entries for physically settled equities/ETFs when enabled.
     - FOMC: block 10:00-14:45 ET; US-CV allowed only after 14:45 ET.
     - CPI / PPI / NFP (08:30 ET release): delay entry start until 10:30 ET.
     """
@@ -282,6 +284,9 @@ def is_macro_blocked(
 
     t = current_dt.time()
     if MacroEventType.EARLY_CLOSE in events:
+        return True
+
+    if block_ex_dividend and MacroEventType.EX_DIVIDEND in events:
         return True
 
     if MacroEventType.FOMC in events:

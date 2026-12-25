@@ -335,9 +335,12 @@ def evaluate_exit_decision(
     else:
         position.breach_started_at = None
 
-    # 3. EOD Pin Guard at 15:50 ET
-    if now.time() >= cfg.exits.eod_guard_time and is_in_eod_pin_zone(spot, position, cfg):
-        return ExitReason.EOD_PIN_GUARD, close_debit_natural
+    # 3. EOD Pin Guard (or mandatory pre-close exit for physically settled equities/ETFs)
+    if now.time() >= cfg.exits.eod_guard_time:
+        if not cfg.product.is_cash_settled:
+            return ExitReason.MANDATORY_PRE_CLOSE, close_debit_natural
+        if is_in_eod_pin_zone(spot, position, cfg):
+            return ExitReason.EOD_PIN_GUARD, close_debit_natural
 
     return None
 

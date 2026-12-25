@@ -24,13 +24,14 @@ class SignalStage(str, Enum):
 
 
 class MacroEventType(str, Enum):
-    """Scheduled macro calendar events affecting trading hours."""
+    """Scheduled macro/corporate events affecting trading hours."""
 
     EARLY_CLOSE = "EARLY_CLOSE"
     FOMC = "FOMC"
     CPI = "CPI"
     PPI = "PPI"
     NFP = "NFP"
+    EX_DIVIDEND = "EX_DIVIDEND"  # Relevant for physically settled equities/ETFs
 
 
 class ExitReason(str, Enum):
@@ -39,6 +40,7 @@ class ExitReason(str, Enum):
     TAKE_PROFIT = "TAKE_PROFIT"
     BREACH_SL = "BREACH_SL"
     EOD_PIN_GUARD = "EOD_PIN_GUARD"
+    MANDATORY_PRE_CLOSE = "MANDATORY_PRE_CLOSE"  # Physically settled equity/ETF EOD close
     CASH_SETTLEMENT = "CASH_SETTLEMENT"
 
 

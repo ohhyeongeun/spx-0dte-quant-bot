@@ -265,7 +265,13 @@ def evaluate_entry_cascade(
         return None
 
     macro_events = tuple(todays_macro_events)
-    if is_macro_blocked(current_dt, macro_events, cfg.macro, stage=None):
+    if is_macro_blocked(
+        current_dt,
+        macro_events,
+        cfg.macro,
+        stage=None,
+        block_ex_dividend=cfg.product.block_ex_dividend,
+    ):
         return None
 
     features = compute_intraday_features(

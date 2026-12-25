@@ -11,6 +11,9 @@ from typing import Tuple
 class ProductConfig:
     """Section 1: Product definition and transaction cost normalization."""
 
+    symbol: str = "SPX"
+    is_cash_settled: bool = True  # False for individual stocks/ETFs (must close before EOD)
+    block_ex_dividend: bool = False  # True for physically settled equities/ETFs
     contract_multiplier: int = 100
     strike_step: float = 5.0
     fee_per_leg: float = 1.25  # Broker + Cboe index fee + OCC combined ($/leg)
@@ -169,3 +172,64 @@ class StrategyConfig:
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     exits: ExitConfig = field(default_factory=ExitConfig)
     macro: MacroCalendarConfig = field(default_factory=MacroCalendarConfig)
+
+    @classmethod
+    def for_preset(cls, preset: str) -> "StrategyConfig":
+        """Build a StrategyConfig preset informed by the author's Q&A notes.
+
+        Supported presets:
+        - "spx": Cboe SPX 0DTE ($15k+ recommended, 10-15pt+ widths, cash-settled)
+        - "xsp": Cboe Mini-SPX XSP 0DTE ($5k+ recommended, 3-4pt widths, cash-settled)
+        - "equity": Physically settled 0DTE ETF/stock (e.g. SPYM/SPY; mandatory pre-close
+          exit and ex-dividend day blackout)
+        - "btc": Crypto BTC daily/0DTE options (cash-settled, wider strike steps)
+        """
+        key = preset.strip().lower()
+        if key == "spx":
+            return cls()
+        if key == "xsp":
+            return cls(
+                product=ProductConfig(
+                    symbol="XSP",
+                    is_cash_settled=True,
+                    block_ex_dividend=False,
+                    contract_multiplier=100,
+                    strike_step=1.0,
+                    fee_per_leg=0.65,
+                    max_roundtrip_fee_ratio=0.010,
+                    candidate_widths=(3.0, 4.0, 5.0),
+                    tick_size_below_3=0.01,
+                    tick_size_at_or_above_3=0.05,
+                )
+            )
+        if key in ("equity", "spym", "spy"):
+            return cls(
+                product=ProductConfig(
+                    symbol=key.upper(),
+                    is_cash_settled=False,
+                    block_ex_dividend=True,
+                    contract_multiplier=100,
+                    strike_step=1.0,
+                    fee_per_leg=0.65,
+                    max_roundtrip_fee_ratio=0.010,
+                    candidate_widths=(3.0, 5.0, 10.0),
+                    tick_size_below_3=0.01,
+                    tick_size_at_or_above_3=0.05,
+                )
+            )
+        if key == "btc":
+            return cls(
+                product=ProductConfig(
+                    symbol="BTC",
+                    is_cash_settled=True,
+                    block_ex_dividend=False,
+                    contract_multiplier=1,
+                    strike_step=500.0,
+                    fee_per_leg=1.0,
+                    max_roundtrip_fee_ratio=0.008,
+                    candidate_widths=(500.0, 1000.0, 1500.0, 2000.0),
+                    tick_size_below_3=1.0,
+                    tick_size_at_or_above_3=5.0,
+                )
+            )
+        raise ValueError(f"Unknown preset '{preset}'. Choose from: spx, xsp, equity, btc.")

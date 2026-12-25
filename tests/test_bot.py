@@ -54,6 +54,7 @@ from spx_0dte_bot.signals import (
     expected_log_growth,
 )
 from spx_0dte_bot.sizing import compute_position_size, minimum_capital_table
+from spx_0dte_bot.tuner import tune_table1_parameters
 from spx_0dte_bot.volatility import (
     build_volatility_snapshot,
     default_u_shaped_weights,
@@ -378,6 +379,81 @@ class TestBacktestAndValidationMetrics(unittest.TestCase):
         res = run_synthetic_demo_backtest(n_days=25, initial_equity=15_000.0, seed=7)
         self.assertGreater(len(res.equity_curve), 1)
         self.assertGreaterEqual(res.final_equity, 0.0)
+
+    def test_presets_equity_mandatory_close_and_ex_dividend(self) -> None:
+        xsp = StrategyConfig.for_preset("xsp")
+        self.assertEqual(xsp.product.symbol, "XSP")
+        self.assertTrue(xsp.product.is_cash_settled)
+        self.assertEqual(xsp.product.candidate_widths, (3.0, 4.0, 5.0))
+
+        eq_cfg = StrategyConfig.for_preset("equity")
+        self.assertFalse(eq_cfg.product.is_cash_settled)
+        self.assertTrue(eq_cfg.product.block_ex_dividend)
+
+        # Ex-dividend day blocked for physically settled equity, allowed for cash-settled SPX
+        dt = datetime(2025, 3, 20, 11, 0)
+        self.assertTrue(
+            is_macro_blocked(
+                dt,
+                [MacroEventType.EX_DIVIDEND],
+                eq_cfg.macro,
+                block_ex_dividend=eq_cfg.product.block_ex_dividend,
+            )
+        )
+        self.assertFalse(
+            is_macro_blocked(
+                dt,
+                [MacroEventType.EX_DIVIDEND],
+                StrategyConfig().macro,
+                block_ex_dividend=False,
+            )
+        )
+
+        # Mandatory pre-close exit at 15:50 ET even far from short strike
+        pos = Position(
+            entry_time=datetime(2025, 3, 20, 11, 0),
+            stage=SignalStage.US_TR,
+            direction=Direction.YES,
+            k1=500.0,
+            k2=505.0,
+            contracts=1,
+            entry_credit=0.60,
+            entry_fee_total=1.30,
+            tp_debit_limit=0.10,
+            sigma_med_at_entry=0.18,
+        )
+        spread = VerticalSpreadCandidate(
+            direction=Direction.YES,
+            k1=500.0,
+            k2=505.0,
+            short_leg=OptionQuote(505.0, "P", 0.35, 0.40, 50, 50),
+            long_leg=OptionQuote(500.0, "P", 0.05, 0.10, 50, 50),
+        )
+        dec = evaluate_exit_decision(
+            now=datetime(2025, 3, 20, 15, 50),
+            spot=530.0,
+            position=pos,
+            current_spread_quote=spread,
+            sigma_rem=0.002,
+            cfg=eq_cfg,
+        )
+        self.assertIsNotNone(dec)
+        assert dec is not None
+        self.assertEqual(dec[0], ExitReason.MANDATORY_PRE_CLOSE)
+
+    def test_calmar_tuner_runs(self) -> None:
+        trials = tune_table1_parameters(
+            base_cfg=StrategyConfig(),
+            objective="calmar",
+            n_days=20,
+            tr_min_edges=(0.030, 0.035),
+            bo_min_edges=(0.025,),
+            cv_min_edges=(0.025,),
+            tr_betas=(0.010, 0.020),
+            min_trades=1,
+        )
+        self.assertEqual(len(trials), 4)
+        self.assertGreaterEqual(trials[0].score, trials[-1].score)
 
 
 if __name__ == "__main__":
