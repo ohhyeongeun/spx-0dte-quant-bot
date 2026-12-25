@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spx-0dte-quant-bot"
+version = "0.1.0"
+description = "Open-source implementation of an asymmetric fat-tail SPX 0DTE vertical credit spread quant bot"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Open-Source Contributors"},
+]
+keywords = ["quant", "options", "spx", "0dte", "credit-spread", "kelly", "trading-bot"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+ibkr = ["ib_insync>=0.9.86"]
+
+[project.scripts]
+spx-0dte-bot = "spx_0dte_bot.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
