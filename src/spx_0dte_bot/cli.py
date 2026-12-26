@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+from spx_0dte_bot.api import run_server
 from spx_0dte_bot.backtest import run_synthetic_demo_backtest
 from spx_0dte_bot.config import StrategyConfig
 from spx_0dte_bot.sizing import minimum_capital_table
@@ -82,6 +83,11 @@ def _cmd_tune(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    run_server(host=args.host, port=args.port)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="spx-0dte-bot",
@@ -122,6 +128,11 @@ def main(argv: list[str] | None = None) -> int:
     p_tune.add_argument("--seed", type=int, default=42, help="RNG seed")
     p_tune.add_argument("--top", type=int, default=5, help="Number of top configs to display")
     p_tune.set_defaults(func=_cmd_tune)
+
+    p_serve = sub.add_parser("serve", help="Run zero-dependency JSON REST API server")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host")
+    p_serve.add_argument("--port", type=int, default=8080, help="Bind port")
+    p_serve.set_defaults(func=_cmd_serve)
 
     args = parser.parse_args(argv)
     return args.func(args)

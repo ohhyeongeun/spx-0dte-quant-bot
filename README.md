@@ -65,7 +65,16 @@ PYTHONPATH=src python -m spx_0dte_bot.cli demo --preset spx --days 60 --equity 1
 
 # Table 1 별표(*) 파라미터 그리드 서치 (Calmar 또는 Sharpe 목적함수)
 PYTHONPATH=src python -m spx_0dte_bot.cli tune --preset spx --objective calmar --days 30 --top 5
+
+# 무의존성 REST API 서버 실행 (웹앱 연동 / 헬스체크 / 가치평가 / 백테스트 / 튜닝)
+PYTHONPATH=src python -m spx_0dte_bot.cli serve --host 127.0.0.1 --port 8080
 ```
+
+### 4. 백엔드 엔지니어링 & REST API 엔드포인트
+
+- **프로덕션 오케스트레이션 (`engine.py`)**: 주문 멱등성 키(중복 주문 차단), 일일 손실 한도 & 누적 낙폭 킬스위치, Stale 시세 피드 차단, SQLite WAL 상태 영속화, Append-only JSONL 감사 로그.
+- **데이터 검증 로더 (`data_io.py`)**: 15분봉 OHLCV CSV 단조 증가·일관성 검증 및 1분 NBBO 옵션 체인 교차 호가 필터링.
+- **REST API (`api.py`)**: `GET /health`, `GET /api/v1/table2?preset=spx`, `POST /api/v1/price`, `POST /api/v1/backtest`, `POST /api/v1/tune` (64 KiB 페이로드 제한, CORS, `X-Request-ID`, `X-Process-Time-Ms`).
 
 ---
 
