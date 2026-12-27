@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RiskLimits {
@@ -71,30 +72,85 @@ impl StateStore {
         })
     }
 
-    fn flush(&self) {
-        if let Some(ref p) = self.path {
-            if let Some(parent) = p.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(json_str) = serde_json::to_string_pretty(&self.state) {
-                let _ = fs::write(p, json_str);
+    /// Persist state atomically: write a temp file in the same directory,
+    /// fsync it, then rename over the target (and fsync the directory on
+    /// Unix). A crash mid-write therefore leaves either the old or the new
+    /// checkpoint, never a truncated one. Errors are returned, never
+    /// silently dropped: callers must not trade on unpersisted state.
+    fn flush(&self) -> Result<(), String> {
+        let Some(ref p) = self.path else {
+            return Ok(());
+        };
+        let json_str = serde_json::to_string_pretty(&self.state).map_err(|e| e.to_string())?;
+        let parent: &Path = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| format!("create state dir: {e}"))?;
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let tmp = parent.join(format!(
+            ".{}.tmp-{}-{}",
+            p.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write_tmp = || -> Result<(), String> {
+            let mut fh = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("create temp state file: {e}"))?;
+            fh.write_all(json_str.as_bytes())
+                .map_err(|e| format!("write temp state file: {e}"))?;
+            fh.sync_all().map_err(|e| format!("fsync temp state file: {e}"))?;
+            Ok(())
+        };
+        if let Err(e) = write_tmp() {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        fs::rename(&tmp, p).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("rename state file: {e}")
+        })?;
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
             }
         }
+        Ok(())
     }
 
     pub fn get_idempotent_order(&self, key: &str) -> Option<&str> {
         self.state.idempotency_keys.get(key).map(|(oid, _)| oid.as_str())
     }
 
-    pub fn record_idempotent_order(&mut self, key: &str, order_id: &str, now: NaiveDateTime) {
+    pub fn record_idempotent_order(
+        &mut self,
+        key: &str,
+        order_id: &str,
+        now: NaiveDateTime,
+    ) -> Result<(), String> {
         self.state
             .idempotency_keys
             .entry(key.to_string())
             .or_insert_with(|| (order_id.to_string(), now.to_string()));
-        self.flush();
+        self.flush()
     }
 
-    pub fn init_day(&mut self, trading_date: NaiveDate, start_equity: f64, hwm: f64) {
+    /// Replace a previously reserved idempotency placeholder with the real
+    /// broker order id once submission returns.
+    pub fn update_idempotent_order(&mut self, key: &str, order_id: &str) -> Result<(), String> {
+        if let Some(entry) = self.state.idempotency_keys.get_mut(key) {
+            entry.0 = order_id.to_string();
+        }
+        self.flush()
+    }
+
+    pub fn init_day(
+        &mut self,
+        trading_date: NaiveDate,
+        start_equity: f64,
+        hwm: f64,
+    ) -> Result<(), String> {
         self.state
             .daily_state
             .entry(trading_date.to_string())
@@ -105,32 +161,46 @@ impl StateStore {
                 high_water_mark: start_equity.max(hwm),
                 kill_switch_active: false,
             });
-        self.flush();
+        self.flush()
     }
 
     pub fn get_day_state(&self, trading_date: NaiveDate) -> Option<&DayState> {
         self.state.daily_state.get(&trading_date.to_string())
     }
 
-    pub fn record_entry(&mut self, trading_date: NaiveDate) {
-        if let Some(ds) = self.state.daily_state.get_mut(&trading_date.to_string()) {
-            ds.entries_count += 1;
-            self.flush();
+    pub fn record_entry(&mut self, trading_date: NaiveDate) -> Result<(), String> {
+        match self.state.daily_state.get_mut(&trading_date.to_string()) {
+            Some(ds) => {
+                ds.entries_count += 1;
+                self.flush()
+            }
+            None => Err("record_entry before init_day".into()),
         }
     }
 
-    pub fn record_pnl(&mut self, trading_date: NaiveDate, pnl_delta: f64, new_equity: f64) {
-        if let Some(ds) = self.state.daily_state.get_mut(&trading_date.to_string()) {
-            ds.realized_pnl += pnl_delta;
-            ds.high_water_mark = ds.high_water_mark.max(new_equity);
-            self.flush();
+    pub fn record_pnl(
+        &mut self,
+        trading_date: NaiveDate,
+        pnl_delta: f64,
+        new_equity: f64,
+    ) -> Result<(), String> {
+        match self.state.daily_state.get_mut(&trading_date.to_string()) {
+            Some(ds) => {
+                ds.realized_pnl += pnl_delta;
+                ds.high_water_mark = ds.high_water_mark.max(new_equity);
+                self.flush()
+            }
+            None => Err("record_pnl before init_day".into()),
         }
     }
 
-    pub fn trigger_kill_switch(&mut self, trading_date: NaiveDate) {
-        if let Some(ds) = self.state.daily_state.get_mut(&trading_date.to_string()) {
-            ds.kill_switch_active = true;
-            self.flush();
+    pub fn trigger_kill_switch(&mut self, trading_date: NaiveDate) -> Result<(), String> {
+        match self.state.daily_state.get_mut(&trading_date.to_string()) {
+            Some(ds) => {
+                ds.kill_switch_active = true;
+                self.flush()
+            }
+            None => Err("trigger_kill_switch before init_day".into()),
         }
     }
 }
@@ -224,7 +294,19 @@ impl<B: BrokerAdapter> TradingEngine<B> {
     ) -> RoutingOutcome {
         let today = now.date();
         if self.store.get_day_state(today).is_none() {
-            self.store.init_day(today, current_equity, current_equity);
+            if let Err(e) = self.store.init_day(today, current_equity, current_equity) {
+                self.audit.log(
+                    "ORDER_REJECTED",
+                    json!({"reason": "STATE_PERSIST_FAILED", "detail": e}),
+                    Some(now),
+                );
+                return RoutingOutcome {
+                    accepted: false,
+                    reason: "STATE_PERSIST_FAILED".into(),
+                    order_id: None,
+                    idempotent_replay: false,
+                };
+            }
         }
         let state = self.store.get_day_state(today).unwrap().clone();
 
@@ -265,7 +347,13 @@ impl<B: BrokerAdapter> TradingEngine<B> {
             0.0
         };
         if daily_loss_pct >= self.risk.max_daily_loss_pct {
-            self.store.trigger_kill_switch(today);
+            if let Err(e) = self.store.trigger_kill_switch(today) {
+                self.audit.log(
+                    "STATE_PERSIST_FAILED",
+                    json!({"op": "trigger_kill_switch", "detail": e}),
+                    Some(now),
+                );
+            }
             self.audit.log(
                 "CIRCUIT_BREAKER_TRIPPED",
                 json!({"reason": "MAX_DAILY_LOSS", "daily_loss_pct": daily_loss_pct}),
@@ -286,7 +374,13 @@ impl<B: BrokerAdapter> TradingEngine<B> {
             0.0
         };
         if total_dd >= self.risk.max_total_drawdown_pct {
-            self.store.trigger_kill_switch(today);
+            if let Err(e) = self.store.trigger_kill_switch(today) {
+                self.audit.log(
+                    "STATE_PERSIST_FAILED",
+                    json!({"op": "trigger_kill_switch", "detail": e}),
+                    Some(now),
+                );
+            }
             self.audit.log(
                 "CIRCUIT_BREAKER_TRIPPED",
                 json!({"reason": "MAX_TOTAL_DRAWDOWN", "total_dd_pct": total_dd}),
@@ -349,7 +443,29 @@ impl<B: BrokerAdapter> TradingEngine<B> {
             };
         }
 
-        // 5. Atomic Cboe COB order submission
+        // 5. Reserve the idempotency key and the daily entry slot and
+        // persist both BEFORE submitting. If persistence fails we must not
+        // trade: after a restart the order would look new and could be
+        // submitted again, bypassing the daily limit / kill switch.
+        let reserved = self
+            .store
+            .record_idempotent_order(&idem_key, "PENDING", now)
+            .and_then(|()| self.store.record_entry(today));
+        if let Err(e) = reserved {
+            self.audit.log(
+                "ORDER_REJECTED",
+                json!({"reason": "STATE_PERSIST_FAILED", "detail": e}),
+                Some(now),
+            );
+            return RoutingOutcome {
+                accepted: false,
+                reason: "STATE_PERSIST_FAILED".into(),
+                order_id: None,
+                idempotent_replay: false,
+            };
+        }
+
+        // 6. Atomic Cboe COB order submission
         let plan = build_entry_order_plan(scored, sizing.contracts, &self.cfg);
         let oid = self.broker.submit_vertical_combo(
             cand.direction,
@@ -359,8 +475,18 @@ impl<B: BrokerAdapter> TradingEngine<B> {
             plan.limit_credit,
             plan.style,
         );
-        self.store.record_idempotent_order(&idem_key, &oid, now);
-        self.store.record_entry(today);
+        // The order is live now. If recording its id fails, the PENDING
+        // reservation still blocks any duplicate after restart; surface
+        // the failure instead of claiming a clean submission.
+        let mut reason = "SUBMITTED".to_string();
+        if let Err(e) = self.store.update_idempotent_order(&idem_key, &oid) {
+            self.audit.log(
+                "STATE_PERSIST_FAILED",
+                json!({"op": "update_idempotent_order", "order_id": oid, "detail": e}),
+                Some(now),
+            );
+            reason = "SUBMITTED_STATE_PERSIST_FAILED".into();
+        }
         self.audit.log(
             "ORDER_SUBMITTED",
             json!({
@@ -375,9 +501,62 @@ impl<B: BrokerAdapter> TradingEngine<B> {
         );
         RoutingOutcome {
             accepted: true,
-            reason: "SUBMITTED".into(),
+            reason,
             order_id: Some(oid),
             idempotent_replay: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "spx-engine-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn flush_is_atomic_and_reloadable() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("state.json");
+        let date = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+        let mut store = StateStore::from_file(&path).unwrap();
+        store.init_day(date, 20_000.0, 20_000.0).unwrap();
+        store
+            .record_idempotent_order("k", "oid-1", date.and_hms_opt(11, 30, 0).unwrap())
+            .unwrap();
+        // No temp file is left behind and the checkpoint reloads intact.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let reloaded = StateStore::from_file(&path).unwrap();
+        assert_eq!(reloaded.get_idempotent_order("k"), Some("oid-1"));
+        assert!(reloaded.get_day_state(date).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_failure_is_returned_not_swallowed() {
+        // Parent path is a regular file, so creating the state dir fails.
+        let dir = temp_dir("fail");
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"x").unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+        let mut store = StateStore::from_file(blocker.join("state.json")).unwrap();
+        assert!(store.init_day(date, 20_000.0, 20_000.0).is_err());
+        assert!(store
+            .record_idempotent_order("k", "oid", date.and_hms_opt(11, 30, 0).unwrap())
+            .is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

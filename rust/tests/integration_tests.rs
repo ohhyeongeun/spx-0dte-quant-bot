@@ -664,7 +664,7 @@ fn test_trading_engine_idempotency_and_kill_switch() {
     assert!(!stale.accepted);
     assert_eq!(stale.reason, "STALE_QUOTE");
 
-    engine.store.record_pnl(now2.date(), -1200.0, 18_800.0);
+    engine.store.record_pnl(now2.date(), -1200.0, 18_800.0).unwrap();
     let tripped = engine.route_entry(now2, now2 - Duration::seconds(1), &scored, &sizing, 18_800.0);
     assert!(!tripped.accepted);
     assert_eq!(tripped.reason, "MAX_DAILY_LOSS");

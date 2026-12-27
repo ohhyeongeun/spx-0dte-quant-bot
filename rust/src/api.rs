@@ -25,9 +25,62 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_BODY_BYTES: usize = 65_536;
+const MAX_REQUEST_LINE_BYTES: u64 = 8_192;
+const MAX_HEADER_LINE_BYTES: u64 = 8_192;
+const MAX_HEADER_BYTES: usize = 32_768;
+const MAX_HEADERS: usize = 100;
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Read one line, refusing to buffer more than `max_bytes` for it.
+/// Returns Ok(None) on clean EOF before any byte.
+fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: u64) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
+    let n = reader.by_ref().take(max_bytes + 1).read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "line exceeds size limit",
+        ));
+    }
+    Ok(Some(line))
+}
+
+// Optional-field helpers: a field that is present but has the wrong type
+// (e.g. "days": -1 or "days": "60") is a validation error, never a
+// silent fall-back to the default. Defaults apply only when absent.
+fn opt_str<'a>(payload: &'a Value, field: &str, default: &'a str) -> Result<&'a str, String> {
+    match payload.get(field) {
+        None => Ok(default),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| format!("field '{field}' must be a string")),
+    }
+}
+
+fn opt_f64(payload: &Value, field: &str, default: f64) -> Result<f64, String> {
+    match payload.get(field) {
+        None => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| format!("field '{field}' must be a finite number")),
+    }
+}
+
+fn opt_u64(payload: &Value, field: &str, default: u64) -> Result<u64, String> {
+    match payload.get(field) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("field '{field}' must be a non-negative integer")),
+    }
+}
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn round_dp(v: f64, dp: i32) -> f64 {
@@ -53,27 +106,19 @@ pub fn parse_et_time(raw: &str) -> Result<NaiveTime, String> {
 }
 
 pub fn handle_price_request(payload: &Value) -> Result<Value, String> {
-    let preset = payload
-        .get("preset")
-        .and_then(Value::as_str)
-        .unwrap_or("spx");
+    let preset = opt_str(payload, "preset", "spx")?;
     let mut cfg = StrategyConfig::for_preset(preset)?;
-    if let Some(fee) = payload.get("fee_per_leg").and_then(Value::as_f64) {
-        cfg.product.fee_per_leg = fee;
+    if payload.get("fee_per_leg").is_some() {
+        cfg.product.fee_per_leg = opt_f64(payload, "fee_per_leg", cfg.product.fee_per_leg)?;
     }
-    if let Some(nu_d) = payload.get("nu_down").and_then(Value::as_f64) {
-        cfg.pricing.nu_down = nu_d;
+    if payload.get("nu_down").is_some() {
+        cfg.pricing.nu_down = opt_f64(payload, "nu_down", cfg.pricing.nu_down)?;
     }
-    if let Some(nu_u) = payload.get("nu_up").and_then(Value::as_f64) {
-        cfg.pricing.nu_up = nu_u;
+    if payload.get("nu_up").is_some() {
+        cfg.pricing.nu_up = opt_f64(payload, "nu_up", cfg.pricing.nu_up)?;
     }
 
-    let direction = Direction::from_str(
-        payload
-            .get("direction")
-            .and_then(Value::as_str)
-            .unwrap_or("YES"),
-    )?;
+    let direction = Direction::from_str(opt_str(payload, "direction", "YES")?)?;
     let spot = payload
         .get("spot")
         .and_then(Value::as_f64)
@@ -90,23 +135,15 @@ pub fn handle_price_request(payload: &Value) -> Result<Value, String> {
         .get("credit")
         .and_then(Value::as_f64)
         .ok_or("missing numeric field 'credit'")?;
-    let mut sigma = payload
-        .get("sigma")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.16);
+    let mut sigma = opt_f64(payload, "sigma", 0.16)?;
     if sigma > 2.0 {
         sigma /= 100.0;
     }
-    let equity = payload
-        .get("equity")
-        .and_then(Value::as_f64)
-        .unwrap_or(15_000.0);
-    let t_et = parse_et_time(
-        payload
-            .get("time_et")
-            .and_then(Value::as_str)
-            .unwrap_or("11:30"),
-    )?;
+    let equity = opt_f64(payload, "equity", 15_000.0)?;
+    if equity <= 0.0 {
+        return Err("equity must be positive".into());
+    }
+    let t_et = parse_et_time(opt_str(payload, "time_et", "11:30")?)?;
 
     if spot <= 0.0 || width <= 0.0 || credit <= 0.0 || credit >= width || sigma <= 0.0 {
         return Err(
@@ -185,20 +222,11 @@ pub fn handle_price_request(payload: &Value) -> Result<Value, String> {
 }
 
 pub fn handle_backtest_request(payload: &Value) -> Result<Value, String> {
-    let preset = payload
-        .get("preset")
-        .and_then(Value::as_str)
-        .unwrap_or("spx");
-    let days = payload.get("days").and_then(Value::as_u64).unwrap_or(60) as usize;
-    let equity = payload
-        .get("equity")
-        .and_then(Value::as_f64)
-        .unwrap_or(15_000.0);
-    let seed = payload.get("seed").and_then(Value::as_u64).unwrap_or(42);
-    let slippage = payload
-        .get("slippage")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.35);
+    let preset = opt_str(payload, "preset", "spx")?;
+    let days = opt_u64(payload, "days", 60)? as usize;
+    let equity = opt_f64(payload, "equity", 15_000.0)?;
+    let seed = opt_u64(payload, "seed", 42)?;
+    let slippage = opt_f64(payload, "slippage", 0.35)?;
 
     if !(5..=252).contains(&days) {
         return Err("days must be between 5 and 252".into());
@@ -236,27 +264,21 @@ pub fn handle_backtest_request(payload: &Value) -> Result<Value, String> {
 }
 
 pub fn handle_tune_request(payload: &Value) -> Result<Value, String> {
-    let preset = payload
-        .get("preset")
-        .and_then(Value::as_str)
-        .unwrap_or("spx");
-    let objective = ObjectiveName::from_str(
-        payload
-            .get("objective")
-            .and_then(Value::as_str)
-            .unwrap_or("calmar"),
-    )?;
-    let days = payload.get("days").and_then(Value::as_u64).unwrap_or(30) as usize;
-    let equity = payload
-        .get("equity")
-        .and_then(Value::as_f64)
-        .unwrap_or(15_000.0);
-    let seed = payload.get("seed").and_then(Value::as_u64).unwrap_or(42);
-    let top = payload
-        .get("top")
-        .and_then(Value::as_u64)
-        .unwrap_or(5)
-        .clamp(1, 20) as usize;
+    let preset = opt_str(payload, "preset", "spx")?;
+    let objective = ObjectiveName::from_str(opt_str(payload, "objective", "calmar")?)?;
+    let days = opt_u64(payload, "days", 30)? as usize;
+    if !(5..=252).contains(&days) {
+        return Err("days must be between 5 and 252".into());
+    }
+    let equity = opt_f64(payload, "equity", 15_000.0)?;
+    if equity <= 0.0 {
+        return Err("equity must be positive".into());
+    }
+    let seed = opt_u64(payload, "seed", 42)?;
+    let top = opt_u64(payload, "top", 5)? as usize;
+    if !(1..=20).contains(&top) {
+        return Err("top must be between 1 and 20".into());
+    }
 
     let cfg = StrategyConfig::for_preset(preset)?;
     let trials = tune_table1_parameters(
@@ -297,33 +319,58 @@ pub fn handle_tune_request(payload: &Value) -> Result<Value, String> {
 fn handle_client(mut stream: TcpStream, started_at: Instant) {
     let t0 = Instant::now();
     let req_id = format!("req-{:08x}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
+    // Bound how long a slow client can hold this thread (slowloris) and
+    // how much it can make us buffer before the body-size check runs.
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
 
     let mut reader = BufReader::new(&stream);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
-        return;
-    }
+    let request_line = match read_line_limited(&mut reader, MAX_REQUEST_LINE_BYTES) {
+        Ok(Some(line)) => line,
+        _ => return,
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return;
     }
-    let method = parts[0];
-    let full_path = parts[1];
+    let method = parts[0].to_string();
+    let full_path = parts[1].to_string();
+    let (method, full_path) = (method.as_str(), full_path.as_str());
 
     let mut content_length: usize = 0;
+    let mut bad_content_length = false;
+    let mut header_bytes: usize = 0;
+    let mut header_count: usize = 0;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+        let line = match read_line_limited(&mut reader, MAX_HEADER_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            _ => return,
+        };
+        if line.trim().is_empty() {
             break;
+        }
+        header_count += 1;
+        header_bytes += line.len();
+        if header_count > MAX_HEADERS || header_bytes > MAX_HEADER_BYTES {
+            return;
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                match v.trim().parse::<usize>() {
+                    Ok(n) => content_length = n,
+                    Err(_) => bad_content_length = true,
+                }
             }
         }
     }
 
-    let (status, reason, body) = if method == "OPTIONS" {
+    let (status, reason, body) = if bad_content_length {
+        (
+            400,
+            "Bad Request",
+            json!({"error": "bad_request", "detail": "Invalid Content-Length header"}),
+        )
+    } else if method == "OPTIONS" {
         (204, "No Content", Value::Null)
     } else if content_length > MAX_BODY_BYTES {
         (
@@ -446,4 +493,34 @@ pub fn run_server(host: &str, port: u16) -> Result<(), String> {
         std::thread::spawn(move || handle_client(stream, started_at));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn oversized_line_is_rejected_without_unbounded_buffering() {
+        let mut r = Cursor::new(vec![b'a'; 100_000]);
+        assert!(read_line_limited(&mut r, MAX_HEADER_LINE_BYTES).is_err());
+        let mut ok = Cursor::new(b"GET /health HTTP/1.1\r\n".to_vec());
+        assert_eq!(
+            read_line_limited(&mut ok, MAX_REQUEST_LINE_BYTES).unwrap().unwrap(),
+            "GET /health HTTP/1.1\r\n"
+        );
+    }
+
+    #[test]
+    fn invalid_optional_params_are_errors_not_defaults() {
+        assert!(handle_backtest_request(&json!({"days": -1})).is_err());
+        assert!(handle_backtest_request(&json!({"days": "60"})).is_err());
+        assert!(handle_backtest_request(&json!({"seed": -1})).is_err());
+        assert!(handle_backtest_request(&json!({"equity": "x"})).is_err());
+        assert!(handle_tune_request(&json!({"days": -5})).is_err());
+        assert!(handle_tune_request(&json!({"top": 0})).is_err());
+        assert!(handle_tune_request(&json!({"top": 21})).is_err());
+        // Absent fields still use defaults.
+        assert!(handle_backtest_request(&json!({"days": 5})).is_ok());
+    }
 }
