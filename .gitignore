@@ -14,3 +14,6 @@ venv/
 *.csv
 *.parquet
 !examples/*.csv
+
+# Rust
+rust/target/
