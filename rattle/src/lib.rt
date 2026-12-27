@@ -1,0 +1,75 @@
+// Uncompiled experimental stub following anthropics/rattle contract syntax.
+// See rattle/README.md for toolchain disclaimer.
+
+#[total]
+#[never_panics]
+pub fn spread_width_allowed(width: u64) -> bool
+    ensures result == (width == 10 || width == 15 || width == 20 || width == 25),
+{
+    width == 10 || width == 15 || width == 20 || width == 25
+}
+
+// All probabilities and fractions scaled in basis points (10_000 = 1.0000).
+#[total]
+#[never_panics]
+pub fn clamp_kelly_bps(
+    v_stage_bps: u64,
+    c_mid_bps: u64,
+    e_max_bps: u64,
+    kappa_bps: u64,
+    f_max_bps: u64,
+    term_structure_inverted: bool,
+) -> u64
+    requires c_mid_bps < 10_000,
+    requires f_max_bps <= 10_000,
+    requires kappa_bps <= 10_000,
+    ensures result <= f_max_bps,
+    ensures v_stage_bps <= c_mid_bps => result == 0,
+{
+    let cap = c_mid_bps + e_max_bps;
+    let v_eff = if v_stage_bps < cap { v_stage_bps } else { cap };
+    if v_eff <= c_mid_bps {
+        return 0;
+    }
+    let denom = 10_000 - c_mid_bps;
+    let f_star_bps = ((v_eff - c_mid_bps) * 10_000) / denom;
+    let eff_kappa = if term_structure_inverted { kappa_bps / 2 } else { kappa_bps };
+    let scaled = (f_star_bps * eff_kappa) / 10_000;
+    if scaled > f_max_bps { f_max_bps } else { scaled }
+}
+
+// Eq. (15): Integer contract count. Never rounds 0 up to 1.
+#[total]
+#[never_panics]
+pub fn discrete_kelly_contracts(
+    equity_cents: u64,
+    bp_cents: u64,
+    f_alloc_bps: u64,
+    risk_per_contract_cents: u64,
+    margin_per_contract_cents: u64,
+    n_depth: u64,
+) -> u64
+    requires risk_per_contract_cents > 0,
+    requires margin_per_contract_cents > 0,
+    requires f_alloc_bps <= 10_000,
+    ensures result <= n_depth,
+    ensures result * risk_per_contract_cents <= (equity_cents / 10_000) * f_alloc_bps + f_alloc_bps,
+    ensures result * margin_per_contract_cents <= bp_cents,
+    ensures (f_alloc_bps == 0 || bp_cents < margin_per_contract_cents || n_depth == 0) => result == 0,
+{
+    let budget = (equity_cents / 10_000) * f_alloc_bps;
+    let n_eq = budget / risk_per_contract_cents;
+    let n_bp = bp_cents / margin_per_contract_cents;
+    let m1 = if n_eq < n_bp { n_eq } else { n_bp };
+    if m1 < n_depth { m1 } else { n_depth }
+}
+
+#[total]
+#[never_panics]
+pub fn kill_switch_triggered(daily_loss_cents: u64, max_daily_loss_cents: u64) -> bool
+    requires max_daily_loss_cents > 0,
+    ensures daily_loss_cents >= max_daily_loss_cents => result,
+    ensures daily_loss_cents < max_daily_loss_cents => !result,
+{
+    daily_loss_cents >= max_daily_loss_cents
+}
