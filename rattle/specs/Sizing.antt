@@ -1,0 +1,9 @@
+-- Uncompiled experimental AnTT specification stub for spx-0dte-quant-bot.
+
+module Spx0Dte.Specs
+
+prop kelly_bounded (f_alloc f_max : Nat) : Prop :=
+  f_alloc <= f_max
+
+prop margin_respected (contracts margin_unit bp : Nat) : Prop :=
+  contracts * margin_unit <= bp
